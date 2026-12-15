@@ -1,0 +1,24 @@
+# Local settings and secrets
+.env
+.env.*
+.codex/
+*.sqlite
+*.sqlite-*
+*.db
+*.log
+*.jsonl
+*.lock
+# Python and build outputs
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.spec
+*.exe
+# Editors and Windows
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
