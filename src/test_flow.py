@@ -10,8 +10,8 @@ import threading
 import time
 import unittest
 
-from bridge import Bridge, choices, client_env, find_server, latest
-from monitor import Monitor, State, limited, Quota, PROMPT
+from bridge import Bridge, ConnectionLost, choices, client_env, find_server, latest
+from monitor import Monitor, State, limited, PROMPT
 
 
 class FakeModel(http.server.BaseHTTPRequestHandler):
@@ -21,7 +21,7 @@ class FakeModel(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         payload = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         self.server.requests.append(payload)
-        if len(self.server.requests) == 1:
+        if len(self.server.requests) <= self.server.limits:
             data = json.dumps({"error": {"type": "usage_limit_reached", "plan_type": "team",
                                "message": "You've hit your usage limit.",
                                "resets_at": int(time.time()) + 3, "resets_in_seconds": 3}}).encode()
@@ -48,7 +48,7 @@ class FakeModel(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def local_run(tmp, base_url, exe, keep_open):
+def local_run(tmp, base_url, exe, keep_open, server):
     env = client_env()
     env.update(CODEX_HOME=str(tmp), NO_PROXY="127.0.0.1,localhost")
     (tmp / "config.toml").write_text(
@@ -58,16 +58,24 @@ def local_run(tmp, base_url, exe, keep_open):
     stop = threading.Event()
     events = []
     class LocalBridge(Bridge):
-        unlocked = False
+        unlocked = 0
+        outage = 0
         def __init__(self, exe, stop):
             super().__init__(exe, stop, env=env, cwd=tmp)
 
         def call(self, method, params=None, timeout=30):
             if method == "account/read":
+                if LocalBridge.outage == 2:
+                    LocalBridge.outage = 3
+                    return {"account": None}
                 return {"account": {"type": "chatgpt", "email": "test.invalid"}}
             if method == "account/rateLimits/read":
-                return {"accountId": "local", "ordinaryUsageAllowed": self.unlocked,
-                        "rateLimits": {"primary": {"usedPercent": 0 if self.unlocked else 100,
+                if LocalBridge.outage == 1:
+                    LocalBridge.outage = 2
+                    raise ConnectionLost()
+                available = self.unlocked >= min(len(server.requests), server.limits)
+                return {"accountId": "local", "ordinaryUsageAllowed": available,
+                        "rateLimits": {"primary": {"usedPercent": 0 if available else 100,
                         "windowDurationMins": 300, "resetsAt": int(time.time())+1}}}
             result = super().call(method, params, timeout)
             if method == "thread/list":
@@ -84,7 +92,9 @@ def local_run(tmp, base_url, exe, keep_open):
             events.append(value[0])
             print(value[0], value[1], flush=True)
             if value[1] == "等待额度恢复":
-                LocalBridge.unlocked = True
+                LocalBridge.unlocked = len(server.requests)
+                if LocalBridge.unlocked == 2 and not LocalBridge.outage:
+                    LocalBridge.outage = 1
 
     b = LocalBridge(exe, stop)
     try:
@@ -97,7 +107,10 @@ def local_run(tmp, base_url, exe, keep_open):
         time.sleep(0.6)
         db = State(tmp / "state.sqlite")
         m = Monitor(exe, db, stop, report, LocalBridge, delay=0.2)
-        timer = threading.Timer(30, stop.set)
+        # Keep real App Server queue timing, accelerate only the retry countdowns.
+        sleep = m.sleep
+        m.sleep = lambda seconds: sleep(0.05 if m.retries else seconds)
+        timer = threading.Timer(70, stop.set)
         timer.start()
         try:
             selected = choices(b, tid)[0]
@@ -106,7 +119,10 @@ def local_run(tmp, base_url, exe, keep_open):
             m.run(selected)
             assert db.sent(tid, turn["id"])
             assert not db.claim(tid, turn["id"])
-            assert "waiting" in events and "done" in events and events.count("run") == 1
+            assert "waiting" in events and "done" in events and events.count("run") == server.limits
+            if server.limits == 2:
+                assert LocalBridge.outage == 3
+                assert db.db.execute("select count(*) from attempts").fetchone()[0] == 2
         finally:
             timer.cancel()
             m.close()
@@ -129,14 +145,18 @@ class TestFlow(unittest.TestCase):
     def test_closed_writer(self):
         self.exercise(False)
 
-    def exercise(self, keep_open):
+    def test_second_limit_with_network_and_login_outage(self):
+        self.exercise(True, limits=2)
+
+    def exercise(self, keep_open, limits=1):
         s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeModel)
         s.requests = []
+        s.limits = limits
         threading.Thread(target=s.serve_forever, daemon=True).start()
         try:
             with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
-                local_run(Path(folder), "http://127.0.0.1:%d/v1" % s.server_port, find_server(), keep_open)
-                self.assertEqual(len(s.requests), 2)
+                local_run(Path(folder), "http://127.0.0.1:%d/v1" % s.server_port, find_server(), keep_open, s)
+                self.assertEqual(len(s.requests), limits + 1)
                 self.assertIn(PROMPT, str(json.loads(s.requests[1])))
         finally:
             s.shutdown()

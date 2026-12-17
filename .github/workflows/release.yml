@@ -63,6 +63,8 @@ jobs:
 
           在桌面版 Codex 登录后选择一个本地会话，点击「开始监控」。助手会等待套餐额度恢复，并在原会话接着执行。
 
+          监控期间遇到网络超时或登录状态暂时不可用时，助手会自动重连并重新核对原会话。已提交但尚未确认的指令不会重复发送。
+
           构建来自标签 $tag 对应的源码。SHA256SUMS.txt 可用于校验下载文件。
           "@
           gh release create "$tag" CodexAutoResume.exe SHA256SUMS.txt --repo "$env:GITHUB_REPOSITORY" --verify-tag --title "CodexAutoResume $tag" --notes "$notes"

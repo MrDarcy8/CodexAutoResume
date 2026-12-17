@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import math
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 from datetime import datetime
 from pathlib import Path
@@ -14,8 +16,8 @@ from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPolygo
 from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QHBoxLayout, QLabel,
                                QListView, QMessageBox, QProgressBar, QPushButton,
                                QVBoxLayout, QWidget)
-from bridge import Attention, Cancelled, ConnectionLost, find_server
-from monitor import Monitor, State
+from bridge import Attention, Cancelled, ConnectionLost, LoginUnavailable, VERSION, find_server
+from monitor import LOG, Monitor, State
 
 NAME = "Codex 自动续跑"
 GREEN = "#087461"
@@ -161,10 +163,13 @@ class Worker(QThread):
             else:
                 guard.load()
         except Cancelled:
-            pass
+            LOG.info("stopped")
         except Exception as e:
+            LOG.warning("stopped %s", type(e).__name__)
             if isinstance(e, Attention):
                 note = str(e)
+            elif isinstance(e, LoginUnavailable):
+                note = "无法确认 ChatGPT 登录状态，请登录 Codex 后刷新。"
             elif isinstance(e, (OSError, ConnectionLost)):
                 note = "无法连接 Codex，请检查登录和网络后刷新。"
             else:
@@ -187,7 +192,7 @@ class Window(QWidget):
         self.deadline = 0
         self.rows = []
         self.setObjectName("window")
-        self.setWindowTitle(NAME)
+        self.setWindowTitle(f"{NAME}  v{VERSION}")
         self.setWindowIcon(QIcon(logo(128)))
         self.setFixedWidth(474)
         self.setStyleSheet(STYLE)
@@ -404,6 +409,15 @@ def main():
     if not lock.tryLock(0):
         QMessageBox.information(None, NAME, "续跑助手已经打开，请查看任务栏。")
         return 0
+    try:
+        handler = RotatingFileHandler(folder / "monitor.log", maxBytes=128 * 1024,
+                                      backupCount=1, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+        LOG.addHandler(handler)
+        LOG.setLevel(logging.INFO)
+        LOG.info("started v%s", VERSION)
+    except OSError:
+        pass  # A locked log file must not prevent monitoring.
     win = Window(folder / "state.sqlite")
     win.show()
     return app.exec()

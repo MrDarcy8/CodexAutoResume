@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 import sqlite3
 import time
 import uuid
 
-from bridge import Attention, Bridge, Cancelled, ConnectionLost, OwnedByDesktop, choices, identity, latest
+from bridge import (Attention, Bridge, Cancelled, ConnectionLost, LoginUnavailable,
+                    OwnedByDesktop, choices, identity, latest)
+
+
+LOG = logging.getLogger("auto_resume")
 
 
 PROMPT = ("上次任务因用量限制中断。请先核对原始要求、当前文件和仍在运行的操作，"
@@ -29,16 +34,22 @@ class Quota:
     held: bool
 
     @classmethod
-    def read(cls, bridge):
-        r = bridge.call("account/rateLimits/read")
+    def read(cls, bridge, *, expect_five=False):
+        r = bridge.call("account/rateLimits/read") or {}
         limits = (r.get("rateLimitsByLimitId") or {}).get("codex") or r.get("rateLimits") or {}
-        if not r.get("accountId") or "ordinaryUsageAllowed" not in r:
-            raise Attention("无法确认套餐内额度是否可用。请检查登录或更新桌面版 Codex。")
+        if not r.get("accountId"):
+            raise LoginUnavailable()
+        if "ordinaryUsageAllowed" not in r or not limits:
+            raise ConnectionLost("quota_incomplete")
         if limits.get("limitId") not in (None, "codex"):
             raise Attention("没有找到 Codex 主额度，请检查工作区。")
         windows = {w.get("windowDurationMins"): w for w in
                    (limits.get("primary"), limits.get("secondary")) if w}
+        if not windows or any(w.get("usedPercent") is None for w in windows.values()):
+            raise ConnectionLost("quota_incomplete")
         if 300 not in windows:
+            if expect_five:
+                raise ConnectionLost("quota_incomplete")
             raise Attention("当前账户没有返回 5 小时额度窗口，请检查工作区。")
         return cls(r["accountId"], windows[300], windows.get(10080, {}),
                    r["ordinaryUsageAllowed"] is True,
@@ -102,8 +113,13 @@ class Monitor:
         self.queued = False
         self.last_claim = 0
         self.saw_block = False
+        self.retries = 0
+        self.last_status = None
 
     def status(self, key, title, text, deadline=0):
+        if self.last_status != (key, title):
+            LOG.info("%s %s", key, title)
+            self.last_status = key, title
         self.report("status", (key, title, text, deadline))
 
     def sleep(self, seconds):
@@ -118,12 +134,15 @@ class Monitor:
     def connect(self):
         self.b = self.factory(self.exe, self.stop)
         user = identity(self.b)
-        if self.user is not None and self.user != user:
-            raise Attention("登录账户或工作区已变化，请重新选择会话。")
+        if self.user is not None:
+            if any(old and new and old != new for old, new in zip(self.user, user)):
+                raise Attention("登录账户或工作区已变化，请重新选择会话。")
+            if any(old and not new for old, new in zip(self.user, user)):
+                raise LoginUnavailable()
         self.user = user
 
     def read_quota(self):
-        q = Quota.read(self.b)
+        q = Quota.read(self.b, expect_five=self.quota is not None)
         if self.quota and self.quota.account != q.account:
             raise Attention("使用额度所属的账户已变化，已停止监控。")
         self.quota = q
@@ -133,6 +152,9 @@ class Monitor:
     def verify(self, tid):
         rows = choices(self.b, tid)
         if not rows:
+            if self.expected and Path(self.expected["path"]).is_file():
+                # Auth refresh may temporarily hide the thread from the account filter.
+                raise ConnectionLost("session_not_visible")
             raise Attention("该会话已归档、不可用或不属于当前账户。")
         row = rows[0]
         if self.expected and (self.expected["id"] != tid or row["path"] != self.expected["path"]
@@ -158,11 +180,27 @@ class Monitor:
                 self.watch(selection["id"])
                 return
             except (ConnectionLost, OSError) as e:
+                if self.stop.is_set():
+                    raise Cancelled() from e
                 if self.inflight:
-                    raise Attention("续跑连接中断，发送结果不确定。请检查原会话，本轮不会重发。") from e
-                self.status("waiting", "正在重新连接", "暂时无法读取 Codex，30 秒后重试。")
+                    # The SQLite claim survives a lost acknowledgment. Observe only.
+                    self.inflight = False
+                    self.queued = True
+                    LOG.info("submission_unconfirmed")
+                delay = (15, 30, 60)[min(self.retries, 2)]
+                self.retries += 1
+                reason = type(e).__name__
+                if isinstance(e, LoginUnavailable):
+                    note = "暂时无法确认登录状态，请保持原账户登录。"
+                elif e.args == ("session_not_visible",):
+                    note = "暂时找不到原会话，正在重新核对。"
+                else:
+                    note = "暂时无法读取 Codex，保留当前监控。"
+                LOG.info("retry %d %s delay=%ds", self.retries, reason, delay)
                 self.close()
-                self.sleep(30)
+                self.status("waiting", "正在重新连接", note + f"{delay} 秒后自动重试。",
+                            time.time() + delay)
+                self.sleep(delay)
 
     def watch(self, tid):
         row = self.verify(tid)
@@ -172,12 +210,15 @@ class Monitor:
         while not self.stop.is_set():
             now = time.time()
             current = stamp(path)
-            if now >= next_quota:
+            turn = latest(self.b, tid) if current != prev or now >= next_scan else None
+            if now >= next_quota or (turn and limited(turn) and turn["id"] != pending):
                 self.read_quota()
                 next_quota = time.time() + 120
-            if current != prev or now >= next_scan:
-                turn = latest(self.b, tid)
+            if turn is not None:
                 prev, next_scan = current, time.time() + 60
+                if self.retries:
+                    LOG.info("reconnected after %d retries", self.retries)
+                    self.retries = 0
                 if not limited(turn):
                     pending = None
                     if self.queued and turn.get("status") == "completed":
@@ -189,13 +230,12 @@ class Monitor:
                         self.status("watch", "已交回 Codex", "原会话已收到指令，继续监听是否再次限额。")
                     else:
                         self.status("watch", "监控中", "仅在本会话明确因额度耗尽而失败时自动继续。")
+                elif self.db.sent(tid, turn["id"]):
+                    pending = None
+                    self.status("watch", "等待会话更新", "已尝试提交，仍在监控。不会重复发送同一轮指令。")
                 elif turn["id"] != pending:
                     self.queued = False
                     pending = turn["id"]
-                    if self.db.sent(tid, pending):
-                        raise Attention("这轮中断已尝试续跑。为避免重复发送，请检查原会话。")
-                    self.read_quota()
-                    next_quota = time.time() + 120
             if pending:
                 if not self.quota.available:
                     self.saw_block = True

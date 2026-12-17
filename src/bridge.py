@@ -9,13 +9,19 @@ import subprocess
 import threading
 import time
 
+VERSION = "1.0.3"
+
 
 class Attention(Exception):
     """Stop and return control to the user."""
 
 
 class ConnectionLost(Exception):
-    pass
+    """Temporary failure. Only retry reads or re-check a previous submission."""
+
+
+class LoginUnavailable(ConnectionLost):
+    """The server cannot currently confirm a ChatGPT sign-in."""
 
 
 class OwnedByDesktop(Exception):
@@ -69,7 +75,7 @@ class Bridge:
         threading.Thread(target=self._reader, daemon=True).start()
         try:
             r = self.call("initialize", {"capabilities": {"experimentalApi": True}, "clientInfo": {
-                "name": "codex_auto_resume", "title": "Codex Auto Resume", "version": "1.0.0"}})
+                "name": "codex_auto_resume", "title": "Codex Auto Resume", "version": VERSION}})
             self.home = Path(r["codexHome"])
             self._write({"method": "initialized", "params": {}})
         except Exception:
@@ -130,8 +136,19 @@ class Bridge:
                 if (method == "thread/resume" and msg["error"].get("code") == -32600
                         and "already has an active writer" in msg["error"].get("message", "")):
                     raise OwnedByDesktop()
-                if method == "account/rateLimits/read":
-                    raise ConnectionLost()
+                err = msg["error"]
+                if err.get("code") not in (-32601, -32602):
+                    if method == "account/read":
+                        raise LoginUnavailable()
+                    if method in {"account/rateLimits/read", "thread/list",
+                                  "thread/turns/list", "thread/queue/list"}:
+                        raise ConnectionLost(method)
+                    if method in {"initialize", "thread/resume"} and any(
+                        s in str(err.get("message", "")).lower() for s in
+                        ("timed out", "timeout", "connection", "network", "unauthorized",
+                         "not logged in", "not authenticated", "sign in", "error sending request")
+                    ):
+                        raise ConnectionLost(method)
                 raise Attention(f"Codex 未能执行 {method}，请检查登录状态、会话及桌面版版本。")
             return msg["result"]
 
@@ -163,9 +180,14 @@ class Bridge:
         try:
             p.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            p.terminate()
-            p.wait(timeout=5)
-        p.stdout.close()
+            try:
+                p.terminate()
+                p.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                # Don't block the retry loop on a reader held by a stalled child.
+                return
+        if not p.stdout.closed:
+            p.stdout.close()
 
 
 def choices(bridge, tid=None):
@@ -201,7 +223,9 @@ def latest(bridge, tid):
 
 
 def identity(bridge):
-    a = bridge.call("account/read").get("account") or {}
+    a = (bridge.call("account/read") or {}).get("account") or {}
+    if not a.get("type"):
+        raise LoginUnavailable()
     if a.get("type") != "chatgpt":
         raise Attention("请用 ChatGPT 账户登录 Codex。本工具不使用 API 密钥。")
     return a.get("email"), a.get("workspaceName")
